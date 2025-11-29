@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LLA/PLACE - Collaborative Canvas</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        
+        /* Global styles: Permanent Dark Gray Theme */
+        body { 
+            font-family: 'Inter', sans-serif; 
+            background-color: #374151; /* Dark Gray background */
+            color: #d1d5db; /* Light gray text */
+        }
+        
+        /* Custom style for the grid container to enforce pixel perfect layout */
+        #pixel-grid {
+            display: grid;
+            grid-template-columns: repeat(32, 1fr); /* 32 columns */
+            width: 512px; /* 32 * 16px pixel size */
+            height: 512px; /* 32 * 16px pixel size */
+            border: 2px solid #38bdf8; /* Blue border for contrast */
+            box-shadow: 0 10px 20px -5px rgba(0, 0, 0, 0.4);
+            margin: 0 auto;
+            overflow: hidden; 
+            background-color: #2c333e; /* Canvas background color (a slightly different dark gray) */
+        }
+
+        .pixel {
+            width: 16px;
+            height: 16px;
+            transition: background-color 0.1s ease;
+            cursor: pointer;
+            box-sizing: border-box; 
+        }
+
+        .pixel:hover {
+            opacity: 0.8;
+            outline: 1px solid rgba(255, 255, 255, 0.5); /* Highlight on hover */
+        }
+        
+        /* Style for the color palette buttons - now square */
+        .palette-btn {
+            width: 2rem;
+            height: 2rem;
+            border-radius: 0; 
+            border: 1px solid #4b5563; /* Subtle border for separation */
+            cursor: pointer;
+            transition: transform 0.1s, border-color 0.1s, box-shadow 0.1s;
+        }
+
+        /* Selected Color: White and thinner outline */
+        .palette-btn.selected {
+            transform: scale(1.15);
+            border-color: #FFFFFF; 
+            box-shadow: 0 0 0 1px #FFFFFF; 
+        }
+
+    </style>
+</head>
+<body>
+
+    <div class="min-h-screen p-4 flex flex-col items-center justify-start">
+        <header class="text-center mb-8 w-full max-w-2xl relative">
+            <h1 class="text-5xl font-extrabold text-gray-100 mb-2">LLA/PLACE</h1>
+            <p class="text-sm text-gray-400 mb-4">A real-time, collaborative 32x32 pixel canvas.</p>
+            <!-- Dark Mode Toggle button removed -->
+        </header>
+
+        <!-- Control Panel: Now uses dark gray classes -->
+        <div class="w-full max-w-2xl bg-gray-700 p-5 shadow-xl mb-8">
+            <div class="flex flex-col space-y-4">
+                
+                <!-- Color Palette -->
+                <div class="flex flex-wrap justify-center items-center space-x-2 space-y-2">
+                    <label class="text-gray-300 font-medium mr-2">Color Palette (12):</label>
+                    <div id="color-palette" class="flex flex-wrap gap-3 justify-center items-center">
+                        <!-- Color buttons will be dynamically generated here -->
+                    </div>
+                </div>
+
+                <!-- Cooldown Status -->
+                <div class="w-full text-center pt-4 border-t border-gray-600">
+                    <p class="text-base font-bold text-gray-200" id="cooldown-status">
+                        <span class="text-blue-400">Time to Place:</span> <span id="cooldown-timer" class="font-extrabold text-green-400">READY</span>
+                    </p>
+                    <p class="text-xs text-gray-400">(10-second placement limit)</p>
+                </div>
+            </div>
+        </div>
+
+        <!-- The Canvas Grid -->
+        <div id="pixel-grid">
+            <!-- Pixels will be dynamically generated here -->
+        </div>
+
+        <!-- Status Message Box -->
+        <div id="message-box" class="mt-8 p-3 transition-all duration-300 ease-in-out hidden w-full max-w-md"></div>
+    </div>
+    
+    <!-- Initialize Lucide Icons (though no longer strictly needed, kept for cleanup) -->
+    <script>
+        document.addEventListener('DOMContentLoaded', () => {
+            // lucide.createIcons();
+        });
+    </script>
+
+    <script type="module">
+        // --- Firebase Imports ---
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Set Firebase Log Level to Debug
+        setLogLevel('Debug');
+
+        // --- Global Constants and Variables ---
+        const GRID_SIZE = 32;
+        const COOLDOWN_SECONDS = 10;
+        const COOLDOWN_MS = COOLDOWN_SECONDS * 1000;
+        const DEFAULT_COLOR = '#FFFFFF'; // White (Initial grid color)
+
+        // 12-Color Palette based on r/place colors
+        const COLOR_PALETTE = [
+            '#FFFFFF', '#000000', '#FF4500', '#FFA800',
+            '#FFD635', '#00A368', '#7EED56', '#2450A4',
+            '#3690EA', '#811E9F', '#FF3881', '#6D482F'
+        ];
+
+        const colorPaletteEl = document.getElementById('color-palette');
+        const pixelGrid = document.getElementById('pixel-grid');
+        const cooldownTimerEl = document.getElementById('cooldown-timer');
+        const messageBox = document.getElementById('message-box');
+
+        let app;
+        let db;
+        let auth;
+        let userId = null; // Still needed for Firestore operations
+        let lastPlacementTime = 0; // Local state for immediate UI cooldown
+        let selectedColor = COLOR_PALETTE[0]; // Start with white selected
+
+        // --- Utility Functions ---
+
+        /**
+         * Converts x, y coordinates to a Firestore Document ID.
+         * @param {number} x
+         * @param {number} y
+         * @returns {string}
+         */
+        const getPixelDocId = (x, y) => `P_${x}_${y}`;
+
+        /**
+         * Displays a temporary message in the UI.
+         * @param {string} message
+         * @param {string} type 'success' or 'error'
+         */
+        function showMessage(message, type) {
+            messageBox.textContent = message;
+            
+            // Reset classes
+            messageBox.classList.remove('hidden', 'bg-red-100', 'text-red-700', 'bg-green-100', 'text-green-700', 'bg-red-900', 'text-red-200', 'bg-green-900', 'text-green-200');
+
+            if (type === 'error') {
+                // Using dark theme appropriate colors for status messages
+                messageBox.classList.add('bg-red-900', 'text-red-200');
+            } else {
+                messageBox.classList.add('bg-green-900', 'text-green-200');
+            }
+            
+            messageBox.classList.remove('hidden');
+
+            setTimeout(() => {
+                messageBox.classList.add('hidden');
+            }, 3000);
+        }
+
+        /**
+         * Updates the cooldown timer UI.
+         */
+        function updateCooldownUI() {
+            const now = Date.now();
+            const timeElapsed = now - lastPlacementTime;
+
+            if (timeElapsed >= COOLDOWN_MS) {
+                cooldownTimerEl.textContent = 'READY';
+                cooldownTimerEl.classList.remove('text-red-400');
+                cooldownTimerEl.classList.add('text-green-400');
+                return;
+            }
+
+            const remainingTime = Math.ceil((COOLDOWN_MS - timeElapsed) / 1000);
+            cooldownTimerEl.textContent = `${remainingTime}s`;
+            cooldownTimerEl.classList.remove('text-green-400');
+            cooldownTimerEl.classList.add('text-red-400');
+        }
+
+        // Start checking cooldown every 100ms
+        setInterval(updateCooldownUI, 100);
+        
+        // --- Firebase and App Initialization ---
+
+        async function initializeFirebase() {
+            try {
+                // Global variables from the environment
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+                const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+                
+                if (!firebaseConfig.projectId) {
+                    console.error("Firebase config is missing or invalid.");
+                    showMessage("Error: Firebase configuration not found.", 'error');
+                    return;
+                }
+
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Authenticate user
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // Get User ID for internal Firestore operations
+                userId = auth.currentUser?.uid || crypto.randomUUID();
+
+                console.log("Firebase initialized. User ID:", userId);
+
+                // Start rendering the grid, palette, and listening for updates
+                setupColorPalette();
+                setupGrid();
+                listenForPixelUpdates(appId);
+
+            } catch (error) {
+                console.error("Error during Firebase initialization or sign-in:", error);
+                showMessage("Initialization Failed. Check console for details.", 'error');
+            }
+        }
+
+        // --- Grid Rendering and Event Handlers ---
+        
+        /**
+         * Creates and attaches the 12 color palette buttons.
+         */
+        function setupColorPalette() {
+            colorPaletteEl.innerHTML = '';
+            COLOR_PALETTE.forEach((color, index) => {
+                const button = document.createElement('button');
+                button.className = 'palette-btn'; 
+                button.style.backgroundColor = color;
+                button.dataset.color = color;
+                
+                // Set the initial selected state
+                if (index === 0) {
+                    button.classList.add('selected');
+                }
+                
+                button.addEventListener('click', () => {
+                    // Remove 'selected' from all others
+                    document.querySelectorAll('.palette-btn').forEach(btn => btn.classList.remove('selected'));
+                    
+                    // Set current button as selected
+                    button.classList.add('selected');
+                    selectedColor = color;
+                });
+                colorPaletteEl.appendChild(button);
+            });
+        }
+
+        function setupGrid() {
+            pixelGrid.innerHTML = '';
+            for (let y = 0; y < GRID_SIZE; y++) {
+                for (let x = 0; x < GRID_SIZE; x++) {
+                    const pixel = document.createElement('div');
+                    pixel.id = getPixelDocId(x, y);
+                    pixel.className = 'pixel';
+                    pixel.style.backgroundColor = DEFAULT_COLOR;
+                    pixel.dataset.x = x;
+                    pixel.dataset.y = y;
+                    pixel.addEventListener('click', handlePixelClick);
+                    pixelGrid.appendChild(pixel);
+                }
+            }
+        }
+
+        async function handlePixelClick(event) {
+            if (!userId) {
+                showMessage("Please wait, connecting to the canvas...", 'error');
+                return;
+            }
+
+            const now = Date.now();
+            if (now < lastPlacementTime + COOLDOWN_MS) {
+                const remaining = Math.ceil((lastPlacementTime + COOLDOWN_MS - now) / 1000);
+                showMessage(`Cooldown active! Wait ${remaining} seconds.`, 'error');
+                return;
+            }
+
+            const x = parseInt(event.target.dataset.x);
+            const y = parseInt(event.target.dataset.y);
+            const color = selectedColor; // Use the globally selected palette color
+
+            try {
+                // 1. Update local state immediately for UI cooldown
+                lastPlacementTime = now;
+                updateCooldownUI();
+
+                // 2. Prepare Firestore path and data
+                const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+                const docRef = doc(db,
+                    `artifacts/${appId}/public/data/rplace_pixels`,
+                    getPixelDocId(x, y)
+                );
+
+                await setDoc(docRef, {
+                    x: x,
+                    y: y,
+                    color: color,
+                    userId: userId,
+                    lastPlaced: serverTimestamp() // Use server timestamp for reliable placement time
+                });
+
+                showMessage(`Pixel placed at (${x}, ${y})!`, 'success');
+
+            } catch (error) {
+                // If setDoc fails, reset local cooldown state
+                lastPlacementTime = 0;
+                updateCooldownUI();
+                console.error("Error placing pixel:", error);
+                showMessage("Failed to place pixel. Check console.", 'error');
+            }
+        }
+
+        // --- Firestore Real-Time Listener ---
+
+        function listenForPixelUpdates(appId) {
+            const pixelsCollectionRef = collection(db,
+                `artifacts/${appId}/public/data/rplace_pixels`
+            );
+            const q = query(pixelsCollectionRef);
+
+            onSnapshot(q, (snapshot) => {
+                snapshot.docChanges().forEach((change) => {
+                    const data = change.doc.data();
+                    const { x, y, color } = data;
+                    const pixelElement = document.getElementById(getPixelDocId(x, y));
+
+                    if (pixelElement) {
+                        // Update the pixel color instantly
+                        pixelElement.style.backgroundColor = color;
+                    }
+                });
+            }, (error) => {
+                console.error("Error listening to real-time updates:", error);
+                showMessage("Lost real-time connection. Try refreshing.", 'error');
+            });
+        }
+
+        // Start the application
+        window.onload = initializeFirebase;
+    </script>
+</body>
+</html>
